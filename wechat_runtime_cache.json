@@ -1,0 +1,17 @@
+{
+  "微信 4.1.9.21::zh-CN::search_results": {
+    "name": "会话",
+    "class_name": "mmui::XTableView",
+    "type_name": "ListControl"
+  },
+  "微信 4.1.9.21::zh-CN::chat_tab": {
+    "name": "微信",
+    "class_name": "mmui::XTabBarItem",
+    "type_name": "ButtonControl"
+  },
+  "微信 4.1.9.21::zh-CN::session_list": {
+    "name": "会话",
+    "class_name": "mmui::XTableView",
+    "type_name": "ListControl"
+  }
+}

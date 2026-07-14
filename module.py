@@ -1,7 +1,6 @@
 import sys
 import time
 import datetime
-import threading
 import keyboard
 
 from PyQt5.QtWidgets import *

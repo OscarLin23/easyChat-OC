@@ -12,6 +12,10 @@ class DROPFILES(Structure):
 	]
 
 
+# DROPFILES 头 + UTF-16 文件路径列表，用于模拟资源管理器复制文件到剪贴板
+metadata = bytes(DROPFILES(sizeof(DROPFILES), 0, 0, 0, True))
+
+
 def setClipboardFiles(paths):
 	files = ("\0".join(paths)).replace("/", "\\")
 	data = files.encode("U16")[2:] + b"\0\0"
@@ -19,7 +23,7 @@ def setClipboardFiles(paths):
 	try:
 		win32clipboard.EmptyClipboard()
 		win32clipboard.SetClipboardData(
-			win32clipboard.CF_HDROP, matedata + data)
+			win32clipboard.CF_HDROP, metadata + data)
 	finally:
 		win32clipboard.CloseClipboard()
 
@@ -30,10 +34,3 @@ def readClipboardFilePaths():
 		return win32clipboard.GetClipboardData(win32clipboard.CF_HDROP)
 	finally:
 		win32clipboard.CloseClipboard()
-
-
-pDropFiles = DROPFILES()
-pDropFiles.pFiles = sizeof(DROPFILES)
-pDropFiles.fWide = True
-matedata = bytes(pDropFiles)
-

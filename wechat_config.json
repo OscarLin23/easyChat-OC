@@ -1,0 +1,22 @@
+{
+    "settings": {
+        "wechat_path": "",
+        "send_interval": 9,
+        "search_wait": 0.6,
+        "system_version": "微信 4.1.9.21",
+        "language": "zh-CN",
+        "wechat_hotkey": "{Ctrl}{Alt}w",
+        "ai_api_base": "",
+        "ai_api_key": "",
+        "ai_model": "",
+        "ai_system_prompt": "你是一个微信聊天助手。请根据提供的聊天上下文，生成一条自然、礼貌、简洁、适合直接发送的中文回复。除非上下文明确要求，否则不要分点，不要解释你的推理。",
+        "ai_auto_add_to_messages": true
+    },
+    "contacts": [
+        "1:胖虎🤒"
+    ],
+    "messages": [
+        "1:text:all::哈哈，学会了技能但没留下成果，这感觉我懂！下次记得随时保存呀。"
+    ],
+    "schedules": []
+}

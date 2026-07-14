@@ -4,13 +4,28 @@ import os
 import itertools
 import json
 import importlib
+import shutil
+import threading
 
+import keyboard
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 from module import *
 from wechat_locale import WeChatLocale
 from versions import VERSIONS, get_version_labels, get_default_version
+from ai_reply import generate_reply, AIReplyError, DEFAULT_SYSTEM_PROMPT
+
+
+SUPPORTED_LANGUAGES = {"zh-CN", "zh-TW", "en-US"}
+AI_SETTING_KEYS = (
+    "ai_api_base",
+    "ai_api_key",
+    "ai_model",
+    "ai_system_prompt",
+    "ai_auto_add_to_messages",
+)
+AI_CONTEXT_DIALOG_COUNT = 30
 
 
 def _load_wechat_class(version_label: str):
@@ -20,6 +35,81 @@ def _load_wechat_class(version_label: str):
     return module.WeChat
 
 
+def get_default_config():
+    return {
+        "settings": {
+            "wechat_path": "",
+            "send_interval": 0,
+            "search_wait": 0.3,
+            "system_version": get_default_version(),
+            "language": "zh-CN",
+            "wechat_hotkey": "{Ctrl}{Alt}w",
+            "ai_api_base": "",
+            "ai_api_key": "",
+            "ai_model": "",
+            "ai_system_prompt": DEFAULT_SYSTEM_PROMPT,
+            "ai_auto_add_to_messages": False,
+        },
+        "contacts": [],
+        "messages": [],
+        "schedules": [],
+    }
+
+
+def normalize_config(config):
+    default_config = get_default_config()
+    normalized = {
+        "settings": default_config["settings"].copy(),
+        "contacts": [],
+        "messages": [],
+        "schedules": [],
+    }
+
+    if isinstance(config, dict):
+        settings = config.get("settings")
+        if isinstance(settings, dict):
+            for key in normalized["settings"]:
+                if key in settings:
+                    normalized["settings"][key] = settings[key]
+
+        for key in ("contacts", "messages", "schedules"):
+            value = config.get(key)
+            if isinstance(value, list):
+                normalized[key] = value
+
+    if normalized["settings"]["system_version"] not in VERSIONS:
+        normalized["settings"]["system_version"] = get_default_version()
+
+    if normalized["settings"]["language"] not in SUPPORTED_LANGUAGES:
+        normalized["settings"]["language"] = default_config["settings"]["language"]
+
+    try:
+        normalized["settings"]["send_interval"] = int(normalized["settings"].get("send_interval", 0))
+    except (TypeError, ValueError):
+        normalized["settings"]["send_interval"] = default_config["settings"]["send_interval"]
+
+    try:
+        normalized["settings"]["search_wait"] = float(normalized["settings"].get("search_wait", 0.3))
+    except (TypeError, ValueError):
+        normalized["settings"]["search_wait"] = default_config["settings"]["search_wait"]
+
+    normalized["settings"]["ai_auto_add_to_messages"] = bool(normalized["settings"].get("ai_auto_add_to_messages", False))
+
+    for key in (
+        "wechat_path",
+        "wechat_hotkey",
+        "ai_api_base",
+        "ai_api_key",
+        "ai_model",
+        "ai_system_prompt",
+    ):
+        value = normalized["settings"].get(key)
+        if not isinstance(value, str):
+            normalized["settings"][key] = default_config["settings"][key]
+
+    return normalized
+
+
 class WechatGUI(QWidget):
 
     def __init__(self):
@@ -27,26 +117,8 @@ class WechatGUI(QWidget):
 
         # 读取之前保存的配置文件，如果没有则新建一个
         self.config_path = "wechat_config.json"
-        if os.path.exists(self.config_path):
-            with open(self.config_path, "r", encoding="utf-8") as r:
-                self.config = json.load(r)
-
-        else:
-            # 默认配置
-            self.config = {
-                "settings": {
-                    "wechat_path": "",
-                    "send_interval": 0,
-                    "search_wait": 0.3,
-                    "system_version": get_default_version(),
-                    "language": "zh-CN",
-                    "wechat_hotkey": "{Ctrl}{Alt}w",
-                },
-                "contacts": [],
-                "messages": [],
-                "schedules": [],
-            }
-            self.save_config()
+        self.config_warning = None
+        self.config = self.load_config()
 
         version_label = self.config["settings"].get("system_version", get_default_version())
         WeChat = _load_wechat_class(version_label)
@@ -56,6 +128,7 @@ class WechatGUI(QWidget):
         )
         self.wechat.search_wait = self.config["settings"].get("search_wait", 0.3)
         self.wechat.hotkey = self.config["settings"].get("wechat_hotkey", "{Ctrl}{Alt}w")
+        self.wechat_lock = threading.RLock()
         self.clock = ClockThread()
         # 连接定时任务错误信号到弹窗函数
         self.clock.error_signal.connect(self.show_clock_error)
@@ -69,9 +142,42 @@ class WechatGUI(QWidget):
         # 判断全局热键是否被按下
         self.hotkey_pressed = False
         keyboard.add_hotkey('ctrl+alt+q', self.hotkey_press)
-        
+
         # 自动打开提示
         self.show_wechat_update_notice()
+
+        if self.config_warning:
+            QMessageBox.warning(self, "配置文件提示", self.config_warning)
+
+    def load_config(self):
+        default_config = get_default_config()
+
+        if not os.path.exists(self.config_path):
+            self.save_config(default_config)
+            return default_config
+
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as r:
+                config = json.load(r)
+        except (json.JSONDecodeError, OSError) as e:
+            backup_path = self.config_path.replace(".json", ".bad.json")
+            try:
+                shutil.move(self.config_path, backup_path)
+            except OSError:
+                backup_path = None
+
+            config = default_config
+            self.save_config(config)
+            if backup_path:
+                self.config_warning = f"配置文件读取失败，原文件已备份为：{backup_path}\n错误信息：{e}"
+            else:
+                self.config_warning = f"配置文件读取失败，已恢复默认配置。\n错误信息：{e}"
+            return config
+
+        normalized = normalize_config(config)
+        if normalized != config:
+            self.save_config(normalized)
+        return normalized
 
     # 根据当前配置重新实例化 self.wechat，并更新 clock 引用
     def _reinit_wechat(self):
@@ -85,8 +191,8 @@ class WechatGUI(QWidget):
         self.wechat.hotkey = self.config["settings"].get("wechat_hotkey", "{Ctrl}{Alt}w")
         # prevent_func 持有的是绑定方法引用，版本切换后必须重新绑定
         if hasattr(self, "clock"):
-            self.clock.prevent_func = self.wechat.prevent_offline
-    
+            self.clock.prevent_func = self._prevent_offline_with_lock
+
     # 显示微信打开方式变更提示
     def show_wechat_open_notice(self):
         msg_box = QMessageBox(self)
@@ -102,7 +208,7 @@ class WechatGUI(QWidget):
         )
         msg_box.setStandardButtons(QMessageBox.Ok)
         msg_box.exec_()
-    
+
     def show_wechat_update_notice(self):
         msg_box = QMessageBox(self)
         msg_box.setIcon(QMessageBox.Information)
@@ -116,13 +222,18 @@ class WechatGUI(QWidget):
         msg_box.exec_()
 
     # 保存当前的配置
-    def save_config(self):
+    def save_config(self, config=None):
+        if config is not None:
+            self.config = config
         with open(self.config_path, "w", encoding="utf8") as w:
             json.dump(self.config, w, indent=4, ensure_ascii=False)
 
     def hotkey_press(self):
         print("hotkey pressed")
         self.hotkey_pressed = True
+
+    def get_ai_settings(self):
+        return {key: self.config["settings"].get(key, get_default_config()["settings"][key]) for key in AI_SETTING_KEYS}
 
     # 显示定时任务错误弹窗
     def show_clock_error(self, error_msg):
@@ -132,6 +243,73 @@ class WechatGUI(QWidget):
         self.clock_info.setText("定时发送（目前未开始）")
         # 弹出错误提示
         QMessageBox.critical(self, "定时任务执行错误", error_msg)
+
+    def _prevent_offline_with_lock(self):
+        with self.wechat_lock:
+            self.wechat.prevent_offline()
+
+    def open_ai_settings_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("AI 回复设置")
+        dialog.setMinimumWidth(560)
+        layout = QVBoxLayout()
+
+        settings = self.get_ai_settings()
+        fields = {}
+
+        rows = [
+            ("API Base URL", "ai_api_base"),
+            ("API Key", "ai_api_key"),
+            ("Model", "ai_model"),
+        ]
+
+        for label_text, key in rows:
+            row = QHBoxLayout()
+            label = QLabel(label_text)
+            edit = QLineEdit()
+            edit.setText(settings[key])
+            if key == "ai_api_key":
+                edit.setEchoMode(QLineEdit.Password)
+            row.addWidget(label)
+            row.addWidget(edit)
+            layout.addLayout(row)
+            fields[key] = edit
+
+        layout.addWidget(QLabel("系统提示词"))
+        prompt_edit = QTextEdit()
+        prompt_edit.setPlainText(settings["ai_system_prompt"])
+        prompt_edit.setMinimumHeight(120)
+        layout.addWidget(prompt_edit)
+        fields["ai_system_prompt"] = prompt_edit
+
+        auto_add_checkbox = QCheckBox("生成后自动加入待发送内容")
+        auto_add_checkbox.setChecked(settings["ai_auto_add_to_messages"])
+        layout.addWidget(auto_add_checkbox)
+
+        button_layout = QHBoxLayout()
+        ok_btn = QPushButton("保存")
+        cancel_btn = QPushButton("取消")
+
+        def on_ok():
+            self.config["settings"]["ai_api_base"] = fields["ai_api_base"].text().strip()
+            self.config["settings"]["ai_api_key"] = fields["ai_api_key"].text().strip()
+            self.config["settings"]["ai_model"] = fields["ai_model"].text().strip()
+            self.config["settings"]["ai_system_prompt"] = fields["ai_system_prompt"].toPlainText().strip() or DEFAULT_SYSTEM_PROMPT
+            self.config["settings"]["ai_auto_add_to_messages"] = auto_add_checkbox.isChecked()
+            self.save_config()
+            if hasattr(self, "ai_auto_add_checkbox"):
+                self.ai_auto_add_checkbox.setChecked(self.config["settings"]["ai_auto_add_to_messages"])
+            dialog.accept()
+
+        ok_btn.clicked.connect(on_ok)
+        cancel_btn.clicked.connect(dialog.reject)
+        button_layout.addStretch()
+        button_layout.addWidget(ok_btn)
+        button_layout.addWidget(cancel_btn)
+        layout.addLayout(button_layout)
+
+        dialog.setLayout(layout)
+        dialog.exec_()
 
     # 选择用户界面的初始化
     def init_choose_contacts(self):
@@ -154,9 +332,6 @@ class WechatGUI(QWidget):
             if not path == "":
                 contacts = self.wechat.find_all_contacts()
                 contacts.to_csv(path, index=False, encoding='utf_8_sig')
-                # with open(path, 'w', encoding='utf-8') as f:
-                #     for contact in contacts:
-                #         f.write(contact + '\n')
 
                 QMessageBox.information(self, "保存成功", "联系人列表保存成功！")
 
@@ -263,7 +438,7 @@ class WechatGUI(QWidget):
 
             self.config["schedules"] = schedules
             self.save_config()
-            
+
         # 按钮响应：增加时间
         def add_contact():
             inputs = [
@@ -305,7 +480,7 @@ class WechatGUI(QWidget):
                     for year, month, day, hour, min in itertools.product(year_list, month_list, day_list, hour_list, min_list):
                         input = f"{year} {month} {day} {hour} {min} {st}-{ed}"
                         self.time_view.addItem(input)
-                    
+
                     update_schedules()
 
         # 按钮响应：删除时间
@@ -313,7 +488,7 @@ class WechatGUI(QWidget):
             for i in range(self.time_view.count() - 1, -1, -1):
                 if self.time_view.item(i).isSelected():
                     self.time_view.takeItem(i)
-            
+
             update_schedules()
 
         # 按钮响应：开始定时
@@ -341,7 +516,6 @@ class WechatGUI(QWidget):
                 prevent_btn.setText("防止自动下线：（目前关闭）")
 
             else:
-                # 弹出提示框
                 QMessageBox.information(self, "防止自动下线", "防止自动下线已开启！每隔一小时自动点击微信窗口，防"
                                                               "止自动下线。请不要在正常使用电脑时使用该策略。")
 
@@ -351,16 +525,13 @@ class WechatGUI(QWidget):
 
         hbox = QHBoxLayout()
 
-        # 左边的时间列表
         self.time_view = MyListWidget()
-        # 加载配置文件里保存的用户
         for schedule in self.config["schedules"]:
             self.time_view.addItem(schedule)
-            
+
         self.clock.clocks = self.time_view
         hbox.addWidget(self.time_view)
 
-        # 右边的按钮界面
         vbox = QVBoxLayout()
         vbox.stretch(1)
 
@@ -388,7 +559,6 @@ class WechatGUI(QWidget):
 
     # 发送消息内容界面的初始化
     def init_send_msg(self):
-        # 在发送消息有变化后更新配置文件
         def update_messages():
             messages = []
             for i in range(self.msg.count()):
@@ -397,7 +567,17 @@ class WechatGUI(QWidget):
             self.config["messages"] = messages
             self.save_config()
 
-        # 从txt中加载消息内容
+        def append_ai_reply_to_messages():
+            text = self.ai_reply_result.toPlainText().strip()
+            if not text:
+                QMessageBox.warning(self, "添加失败", "请先生成 AI 回复内容！")
+                return
+
+            rank = self.msg.count() + 1
+            self.msg.addItem(f"{rank}:text:all::{text}")
+            update_messages()
+            QMessageBox.information(self, "添加成功", "AI 回复已加入待发送内容。")
+
         def load_text():
             path = QFileDialog.getOpenFileName(self, "加载内容文本", "", "文本文件(*.txt)")[0]
             if not path == "":
@@ -407,7 +587,6 @@ class WechatGUI(QWidget):
 
                 QMessageBox.information(self, "加载成功", "内容文本加载成功！")
 
-        # 增加一条文本信息
         def add_text():
             inputs = [
                 "是否需要at他人(无则不填，有则填写所有你要at的人名，用英文逗号分隔。要at所有人就填写'所有人')",
@@ -419,121 +598,153 @@ class WechatGUI(QWidget):
                 at, text, to = dialog.get_input()
                 to = "all" if to == "" else to
                 if text != "":
-                    # 消息的序号
                     rank = self.msg.count() + 1
-
                     self.msg.addItem(f"{rank}:text:{to}:{at}:{str(text)}")
                     update_messages()
 
-        # 增加一个文件
         def add_file():
             dialog = FileDialog()
             if dialog.exec_() == QDialog.Accepted:
                 to, paths = dialog.get_input()
                 to = "all" if to == "" else to
                 if paths != "":
-                    # 将多个文件路径按分号分隔
                     path_list = paths.split(";")
-                    # 循环添加每个文件
                     for path in path_list:
                         path = path.strip()
                         if path != "":
                             self.msg.addItem(f"{self.msg.count()+1}:file:{to}:{str(path)}")
                     update_messages()
 
-        # 删除一条发送的信息
         def del_content():
-            # 删除选中的信息
             for i in range(self.msg.count() - 1, -1, -1):
                 if self.msg.item(i).isSelected():
                     self.msg.takeItem(i)
 
-            # 为所有剩余的信息重新设置编号
             for i in range(self.msg.count()):
                 self.msg.item(i).setText(f"{i+1}:"+self.msg.item(i).text().split(':', 1)[1])
 
             update_messages()
 
-        # 发送按钮响应事件
-        def send_msg(gap=None, st=None, ed=None):
-            # 在每次发送时进行初始化
-            self.hotkey_pressed = False
+        def try_load_current_context():
+            current_name_getter = getattr(self.wechat, "get_current_name", None)
+            if not callable(current_name_getter):
+                QMessageBox.warning(self, "读取失败", "当前版本对象不支持获取当前聊天窗口名称。")
+                return
 
-            # 获取发送间隔
+            try:
+                name = current_name_getter()
+            except Exception as e:
+                QMessageBox.warning(self, "读取失败", f"无法获取当前聊天窗口信息：{e}")
+                return
+
+            dialogs_getter = getattr(self.wechat, "get_dialogs", None)
+            if not callable(dialogs_getter):
+                QMessageBox.warning(self, "读取失败", "当前版本对象不支持读取聊天内容，请手动粘贴上下文。")
+                return
+
+            try:
+                dialogs = dialogs_getter(name, AI_CONTEXT_DIALOG_COUNT, search_user=False)
+            except NotImplementedError:
+                QMessageBox.information(self, "暂未支持", "当前微信版本暂不支持自动提取聊天上下文，请手动粘贴上下文后再生成 AI 回复。")
+                return
+            except Exception as e:
+                QMessageBox.warning(self, "读取失败", f"读取当前聊天上下文失败：{e}")
+                return
+
+            if not dialogs:
+                QMessageBox.information(self, "没有内容", "当前聊天窗口没有读取到可用上下文。")
+                return
+
+            lines = []
+            for item in dialogs:
+                if len(item) >= 3:
+                    msg_type, sender, content = item
+                    if sender:
+                        lines.append(f"[{msg_type}] {sender}: {content}")
+                    else:
+                        lines.append(f"[{msg_type}] {content}")
+
+            self.ai_context_input.setPlainText("\n".join(lines))
+            QMessageBox.information(self, "读取成功", "已尝试从当前聊天窗口填充上下文。")
+
+        def generate_ai_reply_text():
+            context = self.ai_context_input.toPlainText().strip()
+            settings = self.get_ai_settings()
+            try:
+                reply = generate_reply(
+                    api_base=settings["ai_api_base"],
+                    api_key=settings["ai_api_key"],
+                    model=settings["ai_model"],
+                    context=context,
+                    system_prompt=settings["ai_system_prompt"],
+                )
+            except AIReplyError as e:
+                QMessageBox.warning(self, "AI 生成失败", str(e))
+                return
+            except Exception as e:
+                QMessageBox.warning(self, "AI 生成失败", f"生成回复时出现未知错误：{e}")
+                return
+
+            self.ai_reply_result.setPlainText(reply)
+            if self.ai_auto_add_checkbox.isChecked():
+                append_ai_reply_to_messages()
+
+        def send_msg(gap=None, st=None, ed=None):
+            self.hotkey_pressed = False
             interval = send_interval.spin_box.value()
 
             try:
-                # 如果未定义范围的开头和结尾，则默认发送全部信息
-                if st is None:
-                    st = 1
-                    ed = self.msg.count()
+                with self.wechat_lock:
+                    if st is None:
+                        st = 1
+                        ed = self.msg.count()
 
-                # 获得用户编号列表
-                for user_i in range(self.contacts_view.count()):
-                    # 等待间隔时间
-                    time.sleep(int(interval))
+                    for user_i in range(self.contacts_view.count()):
+                        time.sleep(int(interval))
 
-                    rank, name = self.contacts_view.item(user_i).text().split(':', 1)
-                    # For the first message, we need to search user
-                    search_user = True
+                        rank, name = self.contacts_view.item(user_i).text().split(':', 1)
+                        search_user = True
 
-                    for msg_i in range(st - 1, ed):
-                        # 如果全局热键被按下，则停止发送
-                        if self.hotkey_pressed is True:
-                            QMessageBox.warning(self, "发送失败", f"热键已按下，已停止发送！")
-                            return
+                        for msg_i in range(st - 1, ed):
+                            if self.hotkey_pressed is True:
+                                QMessageBox.warning(self, "发送失败", f"热键已按下，已停止发送！")
+                                return
 
-                        msg = self.msg.item(msg_i).text().replace("\\n", "\n")
+                            msg = self.msg.item(msg_i).text().replace("\\n", "\n")
+                            _, type, to, content = msg.split(':', 3)
+                            if to == "all" or str(rank) in to.split(','):
+                                if type == "text":
+                                    at_names, text = content.split(":", 1)
+                                    at_names = at_names.split(",")
+                                    result = self.wechat.send_msg(name, at_names, text, search_user)
+                                    if not result and search_user:
+                                        print(f"跳过无效联系人: {name}")
+                                        break
+                                elif type == "file":
+                                    self.wechat.send_file(name, content, search_user)
 
-                        _, type, to, content = msg.split(':', 3)
-                        # 判断是否需要发送给该用户
-                        if to == "all" or str(rank) in to.split(','):
-                            # 判断为文本内容
-                            if type == "text":
-                                # 分出at的人和发送的文本内容
-                                at_names, text = content.split(":", 1)
-                                at_names = at_names.split(",")
-                                result = self.wechat.send_msg(name, at_names, text, search_user)
-                                if not result and search_user:
-                                    # 联系人未找到，跳过该联系人的所有消息
-                                    print(f"跳过无效联系人: {name}")
-                                    break
-
-                            # 判断为文件内容
-                            elif type == "file":
-                                self.wechat.send_file(name, content, search_user)
-
-                            # 搜索用户只在第一次发送时进行
-                            search_user = False
+                                search_user = False
 
             except Exception as e:
                 QMessageBox.warning(self, "发送失败", f"发送失败！请检查内容格式或是否有遗漏步骤！\n错误信息：{e}")
                 return
 
-        # 左边的布局
         vbox_left = QVBoxLayout()
-
-        # 提示信息
         info = QLabel("添加要发送的内容（程序将按顺序发送）")
 
-        # 输入内容框
         self.msg = MyListWidget()
-        # 加载配置文件里保存的内容
         for message in self.config["messages"]:
             self.msg.addItem(message)
 
         self.clock.send_func = send_msg
-        self.clock.prevent_func = self.wechat.prevent_offline
+        self.clock.prevent_func = self._prevent_offline_with_lock
 
-        # 发送按钮
         send_btn = QPushButton("发送")
         send_btn.clicked.connect(send_msg)
 
-        # 发送不同用户时的间隔
         send_interval = MySpinBox("发送不同用户时的间隔（秒）")
         send_interval.spin_box.setValue(self.config["settings"]["send_interval"])
 
-        # 添加修改间隔的响应
         def change_spin_box():
             interval = send_interval.spin_box.value()
             self.config["settings"]["send_interval"] = interval
@@ -541,7 +752,6 @@ class WechatGUI(QWidget):
 
         send_interval.spin_box.valueChanged.connect(change_spin_box)
 
-        # 搜索联系人等待时间
         search_wait = MyDoubleSpinBox("搜索联系人等待时间（秒）")
         search_wait.spin_box.setValue(self.config["settings"].get("search_wait", 0.3))
 
@@ -553,19 +763,51 @@ class WechatGUI(QWidget):
 
         search_wait.spin_box.valueChanged.connect(change_search_wait)
 
-        vbox_left.addWidget(info)
-        vbox_left.addWidget(self.msg)
-        vbox_left.addWidget(send_interval)
-        vbox_left.addWidget(search_wait)
-        vbox_left.addWidget(send_btn)
+        ai_group = QGroupBox("AI 自动回复")
+        ai_layout = QVBoxLayout()
+        ai_layout.addWidget(QLabel("聊天上下文"))
+        self.ai_context_input = QTextEdit()
+        self.ai_context_input.setPlaceholderText("可手动粘贴聊天上下文；也可点击“尝试读取当前聊天上下文”。")
+        self.ai_context_input.setMinimumHeight(120)
+        ai_layout.addWidget(self.ai_context_input)
 
-        # 右边的选择内容界面
-        vbox_right = QVBoxLayout()
-        vbox_right.stretch(1)
+        ai_context_btn_layout = QHBoxLayout()
+        load_context_btn = QPushButton("尝试读取当前聊天上下文")
+        load_context_btn.clicked.connect(try_load_current_context)
+        ai_settings_btn = QPushButton("AI 设置")
+        ai_settings_btn.clicked.connect(self.open_ai_settings_dialog)
+        ai_context_btn_layout.addWidget(load_context_btn)
+        ai_context_btn_layout.addWidget(ai_settings_btn)
+        ai_layout.addLayout(ai_context_btn_layout)
 
+        ai_layout.addWidget(QLabel("AI 生成回复"))
+        self.ai_reply_result = QTextEdit()
+        self.ai_reply_result.setPlaceholderText("点击“AI生成回复”后，结果会显示在这里。")
+        self.ai_reply_result.setMinimumHeight(120)
+        ai_layout.addWidget(self.ai_reply_result)
 
-        load_btn = QPushButton("加载内容txt文件")
-        load_btn.clicked.connect(load_text)
+        self.ai_auto_add_checkbox = QCheckBox("生成后自动加入待发送内容")
+        self.ai_auto_add_checkbox.setChecked(self.config["settings"].get("ai_auto_add_to_messages", False))
+
+        def change_ai_auto_add(state):
+            self.config["settings"]["ai_auto_add_to_messages"] = bool(state)
+            self.save_config()
+
+        self.ai_auto_add_checkbox.stateChanged.connect(change_ai_auto_add)
+        ai_layout.addWidget(self.ai_auto_add_checkbox)
+
+        ai_action_layout = QHBoxLayout()
+        generate_ai_btn = QPushButton("AI生成回复")
+        generate_ai_btn.clicked.connect(generate_ai_reply_text)
+        append_ai_btn = QPushButton("添加到待发送内容")
+        append_ai_btn.clicked.connect(append_ai_reply_to_messages)
+        ai_action_layout.addWidget(generate_ai_btn)
+        ai_action_layout.addWidget(append_ai_btn)
+        ai_layout.addLayout(ai_action_layout)
+
+        ai_group.setLayout(ai_layout)
+
+        content_action_layout = QHBoxLayout()
 
         text_btn = QPushButton("添加文本内容")
         text_btn.clicked.connect(add_text)
@@ -573,22 +815,30 @@ class WechatGUI(QWidget):
         file_btn = QPushButton("添加文件")
         file_btn.clicked.connect(add_file)
 
-        del_btn = QPushButton("删除内容")
+        del_btn = QPushButton("删除选中内容")
         del_btn.clicked.connect(del_content)
 
-        vbox_right.addWidget(text_btn)
-        vbox_right.addWidget(file_btn)
-        vbox_right.addWidget(del_btn)
-        vbox_right.addWidget(load_btn)
+        load_btn = QPushButton("加载内容txt文件")
+        load_btn.clicked.connect(load_text)
 
-        # 整体布局
+        content_action_layout.addWidget(text_btn)
+        content_action_layout.addWidget(file_btn)
+        content_action_layout.addWidget(del_btn)
+        content_action_layout.addWidget(load_btn)
+
+        vbox_left.addWidget(info)
+        vbox_left.addLayout(content_action_layout)
+        vbox_left.addWidget(self.msg)
+        vbox_left.addWidget(send_interval)
+        vbox_left.addWidget(search_wait)
+        vbox_left.addWidget(send_btn)
+        vbox_left.addWidget(ai_group)
+
         hbox = QHBoxLayout()
         hbox.addLayout(vbox_left)
-        hbox.addLayout(vbox_right)
 
         return hbox
 
-    # 提供选择微信版本的下拉框
     def init_version_choose(self):
         def switch_version(label):
             self.config["settings"]["system_version"] = label
@@ -610,46 +860,35 @@ class WechatGUI(QWidget):
         vbox.addWidget(combo)
         return vbox
 
-    # 提供选择微信语言版本的按钮
     def init_language_choose(self):
         def switch_language():
             if lang_zh_CN_btn.isChecked():
                 self.wechat.lc = WeChatLocale("zh-CN")
                 self.config["settings"]["language"] = "zh-CN"
-
             elif lang_zh_TW_btn.isChecked():
                 self.wechat.lc = WeChatLocale("zh-TW")
                 self.config["settings"]["language"] = "zh-TW"
-
             elif lang_en_btn.isChecked():
                 self.wechat.lc = WeChatLocale("en-US")
                 self.config["settings"]["language"] = "en-US"
-
             self.save_config()
 
-        # 提示信息
         info = QLabel("请选择你的微信系统语言")
-
-        # 选择按钮
         lang_zh_CN_btn = QRadioButton("简体中文")
         lang_zh_TW_btn = QRadioButton("繁体中文")
         lang_en_btn = QRadioButton("English")
 
         if self.config["settings"]["language"] == "zh-CN":
             lang_zh_CN_btn.setChecked(True)
-
         elif self.config["settings"]["language"] == "zh-TW":
             lang_zh_TW_btn.setChecked(True)
-
         elif self.config["settings"]["language"] == "en-US":
             lang_en_btn.setChecked(True)
 
-        # 选择按钮的响应事件
         lang_zh_CN_btn.clicked.connect(switch_language)
         lang_zh_TW_btn.clicked.connect(switch_language)
         lang_en_btn.clicked.connect(switch_language)
 
-        # 整体布局
         hbox = QHBoxLayout()
         hbox.addWidget(lang_zh_CN_btn)
         hbox.addWidget(lang_zh_TW_btn)
@@ -658,30 +897,36 @@ class WechatGUI(QWidget):
         vbox = QVBoxLayout()
         vbox.addWidget(info)
         vbox.addLayout(hbox)
-
         return vbox
-    
-    def initUI(self):
-        # 垂直布局
-        vbox = QVBoxLayout()
 
-        # 微信启动快捷键显示和修改
+    def closeEvent(self, event):
+        self.clock.time_counting = False
+        super().closeEvent(event)
+
+    def initUI(self):
+        main_layout = QVBoxLayout(self)
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QFrame.NoFrame)
+
+        content_widget = QWidget()
+        vbox = QVBoxLayout(content_widget)
+
         hotkey_widget = QWidget()
         hotkey_layout = QHBoxLayout()
         hotkey_info_label = QLabel(f"当前微信启动快捷键: {self.config['settings'].get('wechat_hotkey', '{Ctrl}{Alt}w')}")
-        self.hotkey_info_label = hotkey_info_label  # 保存引用以便后续更新
+        self.hotkey_info_label = hotkey_info_label
 
         change_hotkey_btn = QPushButton("更改快捷键（内含必看说明！）")
+        ai_setting_btn = QPushButton("AI 回复设置")
+        ai_setting_btn.clicked.connect(self.open_ai_settings_dialog)
 
         def open_hotkey_dialog():
-            # 创建自定义对话框
             dialog = QDialog(self)
             dialog.setWindowTitle("修改微信启动快捷键")
             dialog.setMinimumWidth(500)
 
             layout = QVBoxLayout()
-
-            # 添加说明文本
             notice_label = QLabel(
                 "⚠️ 重要说明：\n\n"
                 "程序使用微信内置的快捷键来打开/隐藏微信窗口。\n"
@@ -696,7 +941,6 @@ class WechatGUI(QWidget):
             notice_label.setWordWrap(True)
             layout.addWidget(notice_label)
 
-            # 添加输入框
             input_layout = QHBoxLayout()
             input_label = QLabel("快捷键:")
             input_edit = QLineEdit()
@@ -707,7 +951,6 @@ class WechatGUI(QWidget):
             input_layout.addWidget(input_edit)
             layout.addLayout(input_layout)
 
-            # 添加按钮
             button_layout = QHBoxLayout()
             ok_btn = QPushButton("确定")
             cancel_btn = QPushButton("取消")
@@ -721,11 +964,8 @@ class WechatGUI(QWidget):
                     self.hotkey_info_label.setText(f"当前微信启动快捷键: {new_hotkey}")
                 dialog.accept()
 
-            def on_cancel():
-                dialog.reject()
-
             ok_btn.clicked.connect(on_ok)
-            cancel_btn.clicked.connect(on_cancel)
+            cancel_btn.clicked.connect(dialog.reject)
             button_layout.addStretch()
             button_layout.addWidget(ok_btn)
             button_layout.addWidget(cancel_btn)
@@ -738,22 +978,14 @@ class WechatGUI(QWidget):
 
         hotkey_layout.addWidget(hotkey_info_label)
         hotkey_layout.addWidget(change_hotkey_btn)
+        hotkey_layout.addWidget(ai_setting_btn)
         hotkey_layout.addStretch()
         hotkey_widget.setLayout(hotkey_layout)
 
-        # 选择微信版本界面
         version = self.init_version_choose()
-
-        # 选择微信语言界面
         lang = self.init_language_choose()
-
-        # 用户选择界面
         contacts = self.init_choose_contacts()
-
-        # 发送内容界面
         msg_widget = self.init_send_msg()
-
-        # 定时界面
         clock = self.init_clock()
 
         vbox.addWidget(hotkey_widget)
@@ -766,17 +998,15 @@ class WechatGUI(QWidget):
         vbox.addLayout(clock)
         vbox.addStretch(1)
 
-        # qle.textChanged[str].connect(self.onChanged)
-
-        #获取显示器分辨率
-        desktop = QApplication.desktop()
-        screenRect = desktop.screenGeometry()
-        height = screenRect.height()
-        width = screenRect.width()
-
-        self.setLayout(vbox)
-        # self.setFixedSize(width*0.2, height*0.6)
-        self.setWindowTitle('EasyChat微信助手(作者：LTEnjoy)')
+        scroll_area.setWidget(content_widget)
+        main_layout.addWidget(scroll_area)
+        self.setWindowTitle('EasyChat微信助手')
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            available_rect = screen.availableGeometry()
+            width = min(1200, max(900, int(available_rect.width() * 0.75)))
+            height = min(900, max(700, int(available_rect.height() * 0.85)))
+            self.resize(min(width, available_rect.width()), min(height, available_rect.height()))
         self.show()
 
 
