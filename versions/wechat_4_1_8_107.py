@@ -274,6 +274,15 @@ class WeChat:
     def check_message_updates(self):
         raise NotImplementedError("当前版本仅支持微信 4.1.9.21 的全局未读与当前聊天监听")
 
+    def clear_unread_sessions(
+        self,
+        max_rounds: int = 10,
+        max_per_round: int = 30,
+        context_dialog_count: int = 30,
+        reply_callback=None,
+    ) -> List[dict]:
+        raise NotImplementedError("当前版本暂不支持清除左侧未读会话")
+
     def set_auto_reply(self, contacts):
         self.auto_reply_contacts = contacts
 

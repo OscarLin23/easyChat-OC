@@ -235,6 +235,31 @@ class WechatGUI(QWidget):
     def get_ai_settings(self):
         return {key: self.config["settings"].get(key, get_default_config()["settings"][key]) for key in AI_SETTING_KEYS}
 
+    def _format_dialogs_for_context(self, dialogs):
+        lines = []
+        for item in dialogs:
+            if len(item) >= 3:
+                msg_type, sender, content = item
+                if sender:
+                    lines.append(f"[{msg_type}] {sender}: {content}")
+                else:
+                    lines.append(f"[{msg_type}] {content}")
+        return "\n".join(lines)
+
+    def _generate_ai_reply_for_dialogs(self, chat_name, dialogs):
+        context = self._format_dialogs_for_context(dialogs).strip()
+        if chat_name:
+            context = f"当前会话：{chat_name}\n{context}"
+
+        settings = self.get_ai_settings()
+        return generate_reply(
+            api_base=settings["ai_api_base"],
+            api_key=settings["ai_api_key"],
+            model=settings["ai_model"],
+            context=context,
+            system_prompt=settings["ai_system_prompt"],
+        )
+
     # 显示定时任务错误弹窗
     def show_clock_error(self, error_msg):
         """当定时任务执行出错时显示弹窗提示用户"""
@@ -247,6 +272,74 @@ class WechatGUI(QWidget):
     def _prevent_offline_with_lock(self):
         with self.wechat_lock:
             self.wechat.prevent_offline()
+
+    def _clear_unread_sessions_with_lock(self):
+        clear_func = getattr(self.wechat, "clear_unread_sessions", None)
+        if not callable(clear_func):
+            QMessageBox.information(self, "暂未支持", "当前微信版本暂不支持清除左侧未读会话。")
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "确认清除未读",
+            "该操作会主动打开左侧未读会话，读取上下文，调用 AI 生成回复并填入聊天输入框，但不会自动发送。是否继续？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        try:
+            with self.wechat_lock:
+                events = clear_func(
+                    context_dialog_count=AI_CONTEXT_DIALOG_COUNT,
+                    reply_callback=self._generate_ai_reply_for_dialogs,
+                )
+        except NotImplementedError as e:
+            QMessageBox.information(self, "暂未支持", str(e))
+            return
+        except Exception as e:
+            QMessageBox.warning(self, "清除失败", f"清除未读会话失败：{e}")
+            return
+
+        cleared_count = sum(1 for item in events if item.get("cleared"))
+        failed_count = sum(1 for item in events if item.get("opened_session") is False)
+        context_events = [item for item in events if item.get("context_dialogs")]
+        reply_events = [item for item in events if item.get("ai_reply")]
+        filled_count = sum(1 for item in reply_events if item.get("ai_reply_filled"))
+        reply_failed_count = sum(1 for item in events if item.get("ai_reply_error"))
+        first_reply_error = next((item.get("ai_reply_error") for item in events if item.get("ai_reply_error")), "")
+        if cleared_count:
+            message = f"已尝试清除 {cleared_count} 个未读会话。"
+            if failed_count:
+                message += f"\n其中 {failed_count} 个会话未能定位。"
+            if context_events:
+                message += f"\n已读取 {len(context_events)} 个会话的聊天上下文。"
+                if hasattr(self, "ai_context_input"):
+                    sections = []
+                    for item in context_events:
+                        chat_name = item.get("chat_name") or item.get("name") or "未知会话"
+                        context = self._format_dialogs_for_context(item.get("context_dialogs") or [])
+                        if context:
+                            sections.append(f"【{chat_name}】\n{context}")
+                    if sections:
+                        self.ai_context_input.setPlainText("\n\n".join(sections))
+                        message += "\n上下文已填入 AI 聊天上下文框。"
+            if reply_events:
+                message += f"\n已生成 {len(reply_events)} 条 AI 回复，{filled_count} 条已填入微信聊天输入框。"
+                if hasattr(self, "ai_reply_result"):
+                    sections = []
+                    for item in reply_events:
+                        chat_name = item.get("chat_name") or item.get("name") or "未知会话"
+                        sections.append(f"【{chat_name}】\n{item.get('ai_reply', '')}")
+                    self.ai_reply_result.setPlainText("\n\n".join(sections))
+            if reply_failed_count:
+                message += f"\n其中 {reply_failed_count} 个会话 AI 生成或填入失败。"
+                if first_reply_error:
+                    message += f"\n首个错误：{first_reply_error}"
+            QMessageBox.information(self, "清除完成", message)
+        else:
+            QMessageBox.information(self, "没有未读", "未发现可清除的左侧未读会话。")
 
     def open_ai_settings_dialog(self):
         dialog = QDialog(self)
@@ -418,12 +511,16 @@ class WechatGUI(QWidget):
         del_btn = QPushButton("删除用户")
         del_btn.clicked.connect(del_contact)
 
+        clear_unread_btn = QPushButton("清除未读会话")
+        clear_unread_btn.clicked.connect(self._clear_unread_sessions_with_lock)
+
         vbox.addWidget(info)
         vbox.addWidget(save_btn)
         vbox.addWidget(save_group_btn)
         vbox.addWidget(load_btn)
         vbox.addWidget(add_btn)
         vbox.addWidget(del_btn)
+        vbox.addWidget(clear_unread_btn)
         hbox.addLayout(vbox)
 
         return hbox
@@ -655,16 +752,7 @@ class WechatGUI(QWidget):
                 QMessageBox.information(self, "没有内容", "当前聊天窗口没有读取到可用上下文。")
                 return
 
-            lines = []
-            for item in dialogs:
-                if len(item) >= 3:
-                    msg_type, sender, content = item
-                    if sender:
-                        lines.append(f"[{msg_type}] {sender}: {content}")
-                    else:
-                        lines.append(f"[{msg_type}] {content}")
-
-            self.ai_context_input.setPlainText("\n".join(lines))
+            self.ai_context_input.setPlainText(self._format_dialogs_for_context(dialogs))
             QMessageBox.information(self, "读取成功", "已尝试从当前聊天窗口填充上下文。")
 
         def generate_ai_reply_text():

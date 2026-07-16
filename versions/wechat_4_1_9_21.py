@@ -372,7 +372,7 @@ class WeChat:
         ]
         return any(re.match(pattern, text) for pattern in patterns)
 
-    def _looks_like_session_list(self, control) -> bool:
+    def _looks_like_session_list(self, control, master_rect=None) -> bool:
         class_name = self._safe_class_name(control)
         type_name = self._safe_type_name(control)
         rect = self._safe_rect(control)
@@ -387,15 +387,66 @@ class WeChat:
         if width < 200 or height < 200:
             return False
 
+        if master_rect:
+            master_width = master_rect[2] - master_rect[0]
+            if rect[0] < master_rect[0] - 8 or rect[2] > master_rect[2] + 8:
+                return False
+            if rect[1] < master_rect[1] + 56:
+                return False
+            if width > master_width + 16:
+                return False
+
         try:
             return len(list(control.GetChildren())) > 0
         except Exception:
             return False
 
+    def _get_chat_master_view_control(self):
+        for depth in [7, 8, 9, 10, 11, 12]:
+            try:
+                candidate = auto.GroupControl(Depth=depth, ClassName="mmui::ChatMasterView")
+                if candidate.Exists(0, 0) and self._safe_rect(candidate):
+                    return candidate
+            except Exception:
+                pass
+
+        return None
+
+    def _get_session_list_from_chat_master(self):
+        chat_master = self._get_chat_master_view_control()
+        if chat_master is None:
+            raise LookupError("未能定位左侧聊天栏")
+
+        master_rect = self._safe_rect(chat_master)
+        candidates = []
+        for control, _depth in self._iter_descendants(chat_master, max_depth=10):
+            if not self._looks_like_session_list(control, master_rect=master_rect):
+                continue
+
+            rect = self._safe_rect(control)
+            area = max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
+            score = area
+            if self._safe_name(control) == self.lc.chats:
+                score += 100000
+            if "XTableView" in self._safe_class_name(control):
+                score += 50000
+            candidates.append((score, control))
+
+        if not candidates:
+            raise LookupError("未能定位搜索栏下方的会话列表")
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+
     def _get_session_list_control(self):
-        self.open_wechat()
+        self._focus_chat_page()
 
         def locate():
+            try:
+                return self._get_session_list_from_chat_master()
+            except Exception as e:
+                print(f"[wechat] 左侧聊天栏会话列表定位失败，回退通用定位: {e}")
+
             try:
                 session_list = find_session_list(self.VERSION_LABEL, self.locale)
                 print(f"[wechat] 会话列表动态定位成功: name={session_list.Name}, class={session_list.ClassName}")
@@ -432,6 +483,8 @@ class WeChat:
         height = rect[3] - rect[1]
         if width < 120 or height < 36:
             return False
+        if height > 220:
+            return False
 
         if any(keyword in class_name for keyword in ["badge", "scroll", "header"]):
             return False
@@ -445,27 +498,37 @@ class WeChat:
         )
 
     def _get_session_items(self, session_list) -> List:
-        items = []
-        try:
-            candidates = list(session_list.GetChildren())
-        except Exception:
-            candidates = []
+        candidates = []
+        seen_rects = set()
+        for candidate, depth in self._iter_descendants(session_list, max_depth=8):
+            if depth == 0 or not self._looks_like_session_item(candidate):
+                continue
 
-        for candidate in candidates:
-            if self._looks_like_session_item(candidate):
-                items.append(candidate)
+            rect = self._safe_rect(candidate)
+            if rect in seen_rects:
+                continue
 
-        if not items:
-            for candidate in candidates:
-                try:
-                    children = list(candidate.GetChildren())
-                except Exception:
-                    children = []
+            meta = self._extract_session_meta(candidate)
+            if not meta.get("name") and not meta.get("has_unread"):
+                continue
 
-                for child in children:
-                    if self._looks_like_session_item(child):
-                        items.append(child)
+            seen_rects.add(rect)
+            candidates.append(candidate)
 
+        # 同一行可能暴露多个可点子控件，保留覆盖范围最大的行容器。
+        rows = {}
+        for item in candidates:
+            rect = self._safe_rect(item)
+            if not rect:
+                continue
+            center_y = int((rect[1] + rect[3]) / 2)
+            key = round(center_y / 8)
+            area = max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
+            old = rows.get(key)
+            if old is None or area > old[0]:
+                rows[key] = (area, item)
+
+        items = [item for _area, item in rows.values()]
         items.sort(key=lambda item: self._safe_rect(item)[1] if self._safe_rect(item) else 10 ** 9)
         return items
 
@@ -499,6 +562,51 @@ class WeChat:
 
         return False, 0
 
+    def _extract_chat_session_cell_meta(self, item_name: str):
+        lines = [line.strip() for line in str(item_name or "").splitlines() if line.strip()]
+        if not lines:
+            return None
+
+        name = lines[0]
+        unread = 0
+        has_unread = False
+        preview = ""
+        updated_at = ""
+
+        content_lines = lines[1:]
+        if content_lines and content_lines[0] == "已置顶":
+            content_lines = content_lines[1:]
+
+        for index, line in enumerate(content_lines):
+            unread_match = re.match(r"^\[(\d+)条\]\s*(.*)$", line)
+            if unread_match:
+                has_unread = True
+                unread = max(unread, int(unread_match.group(1)))
+                inline_preview = unread_match.group(2).strip()
+                if inline_preview:
+                    preview = inline_preview
+                elif index + 1 < len(content_lines):
+                    preview = content_lines[index + 1]
+                continue
+
+            if self._looks_like_session_time(line):
+                updated_at = line
+                continue
+
+            if line == "消息免打扰":
+                continue
+
+            if not preview:
+                preview = line
+
+        return {
+            "name": name,
+            "preview": preview,
+            "updated_at": updated_at,
+            "has_unread": has_unread or unread > 0,
+            "unread": unread if unread > 0 else (1 if has_unread else 0),
+        }
+
     def _extract_session_meta(self, item):
         item_rect = self._safe_rect(item)
         name = ""
@@ -511,6 +619,11 @@ class WeChat:
         time_candidates = []
 
         item_name = self._safe_name(item)
+        if self._safe_class_name(item) == "mmui::ChatSessionCell":
+            meta = self._extract_chat_session_cell_meta(item_name)
+            if meta is not None:
+                return meta
+
         if item_name and not item_name.isdigit() and not self._looks_like_session_time(item_name):
             title_candidates.append((80, item_name))
 
@@ -612,6 +725,9 @@ class WeChat:
             snapshot.append(meta)
             seen_names.add(session_name)
         return snapshot
+
+    def _get_unread_session_metas(self, snapshot: List) -> List:
+        return [meta for meta in snapshot if self._normalize_session_state(meta)["has_unread"]]
 
     def _store_session_snapshot(self, snapshot: List):
         session_map = {}
@@ -811,13 +927,24 @@ class WeChat:
         self._store_session_snapshot(refreshed_snapshot)
         return events
 
+    def _click_session_item(self, item, session_name: str) -> bool:
+        rect = self._safe_rect(item)
+        if not rect:
+            return False
+
+        width = max(1, rect[2] - rect[0])
+        x_offset = min(max(int(width * 0.52), 120), max(1, width - 16))
+        x = rect[0] + x_offset
+        y = int((rect[1] + rect[3]) / 2)
+        auto.Click(x, y)
+        return True
+
     def _focus_session_by_name(self, session_name: str) -> bool:
         session_list = self._get_session_list_control()
         for item in self._get_session_items(session_list):
             meta = self._extract_session_meta(item)
             if meta.get("name") == session_name:
-                click(item)
-                return True
+                return self._click_session_item(item, session_name)
         return False
 
     def _get_meaningful_dialogs(self, dialogs: List) -> List:
@@ -908,6 +1035,31 @@ class WeChat:
             "dialogs": new_dialogs,
             "auto_replied": auto_replied,
         }, actual_name
+
+    def _read_active_session_context(self, session_name: str, dialog_count: int = 30):
+        dialog_count = max(1, int(dialog_count or 1))
+        dialogs = self.get_dialogs(session_name, dialog_count, search_user=False)
+        actual_name = self._get_single_chat_title() or session_name
+        self._update_dialog_cache(actual_name, dialogs)
+        return dialogs, actual_name
+
+    def fill_current_chat_input(self, text: str) -> bool:
+        text = (text or "").strip()
+        if not text:
+            return False
+
+        if not self._safe_focus_input_area():
+            try:
+                input_view = self._get_chat_input_view_control()
+                if input_view is None:
+                    return False
+                click(input_view)
+                time.sleep(0.1)
+            except Exception:
+                return False
+
+        self.paste_text(text)
+        return True
 
     # 防止微信长时间挂机导致掉线
     def prevent_offline(self):
@@ -1138,6 +1290,116 @@ class WeChat:
             refreshed_snapshot = session_snapshot
 
         self._store_session_snapshot(refreshed_snapshot)
+        return results
+
+    def clear_unread_sessions(
+        self,
+        max_rounds: int = 10,
+        max_per_round: int = 30,
+        context_dialog_count: int = 30,
+        reply_callback=None,
+    ) -> List[dict]:
+        results = []
+        max_rounds = max(1, int(max_rounds or 1))
+        max_per_round = max(1, int(max_per_round or 1))
+        context_dialog_count = max(1, int(context_dialog_count or 1))
+        previous_remaining_names = None
+        stalled_rounds = 0
+
+        self.reset_message_monitor_state()
+        self._focus_chat_page()
+
+        for _ in range(max_rounds):
+            try:
+                snapshot = self._capture_session_snapshot()
+            except Exception as e:
+                print(f"[wechat] 获取会话树未读快照失败: {e}")
+                return results
+
+            unread_metas = self._get_unread_session_metas(snapshot)
+            if not unread_metas:
+                self._store_session_snapshot(snapshot)
+                self._pending_unread_sessions.clear()
+                return results
+
+            opened_count = 0
+            for meta in unread_metas[:max_per_round]:
+                session_name = meta.get("name", "").strip()
+                if not session_name:
+                    continue
+
+                event = self._build_session_badge_event(meta)
+                if not self._focus_session_by_name(session_name):
+                    print(f"[wechat] 清除未读时无法定位会话: {session_name}")
+                    event["opened_session"] = False
+                    event["cleared"] = False
+                    results.append(event)
+                    continue
+
+                time.sleep(0.25)
+                try:
+                    context_dialogs, actual_name = self._read_active_session_context(
+                        session_name,
+                        dialog_count=context_dialog_count,
+                    )
+                except Exception as e:
+                    print(f"[wechat] 清除未读后读取上下文失败: {session_name}: {e}")
+                    context_dialogs = []
+                    actual_name = self._get_single_chat_title() or session_name
+
+                meaningful_context = self._get_meaningful_dialogs(context_dialogs)
+                take = max(1, min(len(meaningful_context), int(event.get("unread", 1) or 1)))
+                event["chat_name"] = actual_name
+                event["name"] = actual_name
+                event["context_dialogs"] = context_dialogs
+                event["new_dialogs"] = meaningful_context[-take:] if meaningful_context else []
+
+                if reply_callback is not None and context_dialogs:
+                    try:
+                        reply_text = (reply_callback(actual_name, context_dialogs) or "").strip()
+                    except Exception as e:
+                        print(f"[wechat] AI 生成回复失败: {actual_name}: {e}")
+                        event["ai_reply_error"] = str(e)
+                    else:
+                        event["ai_reply"] = reply_text
+                        if reply_text:
+                            try:
+                                event["ai_reply_filled"] = self.fill_current_chat_input(reply_text)
+                            except Exception as e:
+                                print(f"[wechat] AI 回复填入输入框失败: {actual_name}: {e}")
+                                event["ai_reply_filled"] = False
+                                event["ai_reply_error"] = str(e)
+
+                event["opened_session"] = True
+                event["cleared"] = True
+                results.append(event)
+                opened_count += 1
+
+            time.sleep(0.2)
+
+            try:
+                refreshed_snapshot = self._capture_session_snapshot()
+            except Exception as e:
+                print(f"[wechat] 清除未读后刷新会话树快照失败: {e}")
+                refreshed_snapshot = snapshot
+
+            self._store_session_snapshot(refreshed_snapshot)
+            remaining_metas = self._get_unread_session_metas(refreshed_snapshot)
+            if not remaining_metas:
+                self._pending_unread_sessions.clear()
+                return results
+
+            remaining_names = {meta.get("name", "").strip() for meta in remaining_metas if meta.get("name", "").strip()}
+            self._pending_unread_sessions.intersection_update(remaining_names)
+            if opened_count == 0 or remaining_names == previous_remaining_names:
+                stalled_rounds += 1
+                if stalled_rounds >= 2:
+                    return results
+            else:
+                stalled_rounds = 0
+
+            previous_remaining_names = remaining_names
+
         return results
 
     # 设置自动回复的联系人
